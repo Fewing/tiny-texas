@@ -17,7 +17,7 @@ class BotObservation:
     seat_index: int
     hole_cards: list[str]
     community_cards: list[str]
-    pot: int
+    pot: int  # Current chips eligible for this player, before paying the call.
     stack: int
     current_bet: int
     legal_actions: list[dict]

@@ -127,7 +127,14 @@ class MonteCarloBot:
                     best_ev = candidate_ev
 
         all_in_action = _find_action(legal_actions, "all_in")
-        if all_in_action is not None and self._should_consider_all_in(equity, made_category, observation):
+        call = _find_action(legal_actions, "call")
+        # An all-in call has no fold equity and was already evaluated above.
+        can_increase_bet = call is None or call["amount"] < observation.stack
+        if (
+            all_in_action is not None
+            and can_increase_bet
+            and self._should_consider_all_in(equity, made_category, observation)
+        ):
             candidate = PlayerAction("all_in", int(all_in_action.get("amount", 0)))
             candidate_ev = self._pressure_ev(candidate, equity, observation)
             if candidate_ev > best_ev:

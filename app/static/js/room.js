@@ -704,6 +704,9 @@ function renderResult() {
   resultBody.innerHTML = `
     <div class="result-summary">第 ${result.hand_number} 手 · 底池 ${format(result.pot)} · ${result.reason === "showdown" ? "摊牌" : "弃牌结算"}</div>
     <div class="result-winners">${winners}</div>
+    ${(result.refunds ?? []).map((refund) =>
+      `<div class="result-summary">未跟注筹码退回给 ${escapeHtml(displayName(refund))} · ${format(refund.amount)}</div>`
+    ).join("")}
     ${result.community_cards.length ? `<div class="card-row">${result.community_cards.map((card) => cardHtml(card)).join("")}</div>` : ""}
     <div class="showdown-list">${result.showdown_players.map((player) => `
       <article class="showdown-row">

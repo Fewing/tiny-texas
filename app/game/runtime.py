@@ -134,6 +134,7 @@ class HandResult:
     pot: int
     community_cards: list[str]
     awards: list[dict]
+    refunds: list[dict]
     showdown_hands: dict[str, list[str]]
     showdown_players: list[dict]
     summary: dict
@@ -148,6 +149,7 @@ class HandResult:
             "pot": self.pot,
             "community_cards": self.community_cards,
             "awards": self.awards,
+            "refunds": self.refunds,
             "showdown_hands": self.showdown_hands,
             "showdown_players": self.showdown_players,
             "summary": self.summary,
@@ -564,8 +566,14 @@ class RoomRuntime:
             ]
         )
         active_seat_count = len([opponent for opponent in self.players.values() if opponent.in_hand and not opponent.folded])
-        acting_seats = [seat for seat, opponent in self.players.items() if self._can_act(opponent)]
-        players_to_act = self._players_to_act_after(player.seat_index, acting_seats)
+        players_to_act = sum(
+            1 for other in self.players.values()
+            if other is not player and self._can_act(other)
+            and (not other.has_acted or other.current_bet < self.current_bet)
+        )
+        # Include folded chips, but exclude side pots beyond this player's reach.
+        cap = player.total_bet + player.stack
+        eligible_pot = sum(min(other.total_bet, cap) for other in self.players.values())
         return BotObservation(
             room_code=self.config.code,
             hand_number=self.hand_number,
@@ -573,7 +581,7 @@ class RoomRuntime:
             seat_index=player.seat_index,
             hole_cards=list(player.hole_cards),
             community_cards=list(self.community_cards),
-            pot=self.pot,
+            pot=eligible_pot,
             stack=player.stack,
             current_bet=player.current_bet,
             legal_actions=legal_actions,
@@ -650,7 +658,24 @@ class RoomRuntime:
             return actors[0].current_bet == self.current_bet
         return all(player.has_acted and player.current_bet == self.current_bet for player in actors)
 
+    def _refund_uncalled(self) -> list[dict]:
+        # Folded contributions also count when determining the matched amount.
+        contributors = sorted(self.players.values(), key=lambda p: p.total_bet, reverse=True)
+        leader = contributors[0]
+        amount = leader.total_bet - contributors[1].total_bet
+        if not amount:
+            return []
+        leader.total_bet -= amount
+        leader.stack += amount
+        return [{
+            "user_id": leader.user_id,
+            "username": leader.username,
+            "seat_index": leader.seat_index,
+            "amount": amount,
+        }]
+
     def _finish_by_fold(self) -> HandResult:
+        refunds = self._refund_uncalled()
         winner = self._nonfolded_players()[0]
         pot = self.pot
         winner.stack += pot
@@ -663,9 +688,10 @@ class RoomRuntime:
                 "hand_rank": "无人争夺",
             }
         ]
-        return self._complete_hand("fold", pot, awards, {}, [])
+        return self._complete_hand("fold", pot, awards, refunds, {}, [])
 
     def _finish_showdown(self) -> HandResult:
+        refunds = self._refund_uncalled()
         values = {
             player.seat_index: evaluate(player.hole_cards + self.community_cards)
             for player in self._nonfolded_players()
@@ -725,13 +751,14 @@ class RoomRuntime:
             }
             for player in sorted(self._nonfolded_players(), key=lambda item: item.seat_index)
         ]
-        return self._complete_hand("showdown", self.pot, awards, showdown_hands, showdown_players)
+        return self._complete_hand("showdown", self.pot, awards, refunds, showdown_hands, showdown_players)
 
     def _complete_hand(
         self,
         reason: str,
         pot: int,
         awards: list[dict],
+        refunds: list[dict],
         showdown_hands: dict[str, list[str]],
         showdown_players: list[dict],
     ) -> HandResult:
@@ -743,6 +770,7 @@ class RoomRuntime:
             pot=pot,
             community_cards=list(self.community_cards),
             awards=awards,
+            refunds=refunds,
             showdown_hands=showdown_hands,
             showdown_players=showdown_players,
             summary={
@@ -832,19 +860,10 @@ class RoomRuntime:
                 return candidate
         return None
 
-    def _players_to_act_after(self, seat_index: int, acting_seats: list[int]) -> int:
-        acting_seat_set = set(acting_seats)
-        count = 0
-        for offset in range(1, self.config.seat_count):
-            candidate = (seat_index + offset) % self.config.seat_count
-            if candidate in acting_seat_set:
-                count += 1
-        return count
-
     def _position_label(self, active_seat_count: int, players_to_act: int) -> str:
         if active_seat_count <= 2:
             return "heads_up"
-        if players_to_act <= 1:
+        if players_to_act <= 1 or (self.phase == PREFLOP and self.dealer_seat == self.current_turn_seat):
             return "late"
         if players_to_act >= max(2, active_seat_count - 2):
             return "early"

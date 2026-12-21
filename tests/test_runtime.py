@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from app.bots import MonteCarloBot
 from app.game.runtime import (
     QUICK_PHRASE_COOLDOWN_SECONDS,
     QUICK_PHRASE_TTL_SECONDS,
@@ -206,8 +207,81 @@ def test_fold_awards_pot_and_finishes_hand():
     assert runtime.phase == "waiting"
     assert runtime.last_result is not None
     assert runtime.last_result.reason == "fold"
-    assert runtime.last_result.pot == 15
+    assert runtime.last_result.pot == 10
+    assert runtime.last_result.awards[0]["amount"] == 10
+    assert runtime.last_result.refunds == [
+        {"user_id": 2, "username": "bob", "seat_index": 1, "amount": 5}
+    ]
+    assert runtime.players[1].stack == 1005
     assert runtime.last_result.showdown_players == []
+
+
+def test_short_stack_bot_odds_and_uncalled_showdown_refund():
+    runtime = make_runtime()
+    seat_two_players(runtime)
+    runtime.players[0].stack = 100
+    runtime.start_hand()
+    runtime.players[0].hole_cards = ["As", "Ah"]
+    runtime.players[1].hole_cards = ["2c", "3c"]
+    runtime.deck = ["Ks", "8s", "9d", "6h", "4c"]
+    runtime.submit_action(1, "call")
+    runtime.submit_action(2, "check")
+    runtime.submit_action(2, "all_in")
+    observation = runtime.bot_observation_for_user(1)
+    assert runtime.pot == 1010
+    assert observation.pot == 110
+    bot = MonteCarloBot()
+    assert bot._act_postflop(0.28, observation, observation.legal_actions).action_type == "fold"
+    result = runtime.submit_action(1, "call")
+    assert result.pot == 200
+    assert [(a["user_id"], a["amount"]) for a in result.awards] == [(1, 200)]
+    assert result.to_public()["refunds"] == [
+        {"user_id": 2, "username": "bob", "seat_index": 1, "amount": 900}
+    ]
+    assert [p.stack for p in runtime.players.values()] == [200, 900]
+
+
+def test_bot_position_counts_pending_decisions_and_reopens_after_raise():
+    runtime = make_runtime()
+    for user in range(1, 7):
+        runtime.seat_player(user, str(user), user - 1)
+        runtime.set_ready(user)
+    runtime.start_hand()
+    for acted, user in enumerate([4, 5, 6, 1, 2, 3]):
+        observation = runtime.bot_observation_for_user(user)
+        assert observation.players_to_act == 5 - acted
+        if user == 1:
+            assert observation.position == "late"
+        runtime.submit_action(user, "check" if user == 3 else "call")
+    assert runtime.bot_observation_for_user(2).players_to_act == 5
+    runtime.submit_action(2, "check")
+    runtime.submit_action(3, "bet", 20)
+    assert runtime.bot_observation_for_user(4).players_to_act == 4
+
+
+def test_bot_pot_counts_folded_chips_and_caps_each_opponent():
+    runtime = make_runtime()
+    for user, stack in enumerate([50, 1000, 1000, 1000], 1):
+        runtime.seat_player(user, str(user), user - 1)
+        runtime.players[user - 1].stack = stack
+        runtime.set_ready(user)
+    runtime.start_hand()
+    runtime.submit_action(4, "call")
+    runtime.submit_action(1, "call")
+    runtime.submit_action(2, "raise", 200)
+    runtime.submit_action(3, "call")
+    runtime.submit_action(4, "fold")
+    observation = runtime.bot_observation_for_user(1)
+    assert observation.pot == 10 + 50 + 50 + 10
+    assert observation.players_to_act == 0
+    result = runtime.submit_action(1, "call")
+    assert result is None
+    for _ in range(3):
+        runtime.submit_action(2, "check")
+        result = runtime.submit_action(3, "check")
+    assert result.refunds == []
+    assert sum(a["amount"] for a in result.awards) == result.pot == 460
+    assert sum(p.stack for p in runtime.players.values()) == 3050
 
 
 def test_rebuy_adds_room_scoped_player_marker():
