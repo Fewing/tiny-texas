@@ -176,6 +176,7 @@ class RoomRuntime:
     last_result: HandResult | None = None
     hand_started_at: datetime | None = None
     next_bot_user_id: int = -1
+    bot_loop_active: bool = False
 
     @property
     def code(self) -> str:
@@ -193,6 +194,7 @@ class RoomRuntime:
         player_type: str = "human",
         bot_strategy: str | None = None,
         bot_variant: str | None = None,
+        connected: bool | None = None,
     ) -> None:
         if self.phase != WAITING:
             raise GameError("只能在两手牌之间入座。")
@@ -205,12 +207,15 @@ class RoomRuntime:
         if current_player is not None:
             stack = current_player.stack
             ready = current_player.ready
+            is_connected = current_player.connected if connected is None else connected
         elif occupied is not None:
             stack = occupied.stack
             ready = occupied.ready
+            is_connected = occupied.connected if connected is None else connected
         else:
             stack = self.player_stacks.get(user_id, self.config.buy_in)
             ready = False
+            is_connected = bool(connected)
         for existing_seat, player in list(self.players.items()):
             if player.user_id == user_id and existing_seat != seat_index:
                 self._remember_player_stack(player)
@@ -225,6 +230,7 @@ class RoomRuntime:
             bot_variant=bot_variant,
             stack=stack,
             ready=ready,
+            connected=is_connected,
         )
 
     def add_bot(self, username: str, seat_index: int, bot_strategy: str, bot_variant: str) -> PlayerRuntime:
@@ -287,10 +293,12 @@ class RoomRuntime:
         self._remember_player_stack(player)
         del self.players[seat_index]
 
-    def set_connected(self, user_id: int, connected: bool) -> None:
+    def set_connected(self, user_id: int, connected: bool) -> bool:
         player = self._player_for_user(user_id)
-        if player is not None:
-            player.connected = connected
+        if player is None or player.connected == connected:
+            return False
+        player.connected = connected
+        return True
 
     def set_ready(self, user_id: int, ready: bool = True) -> None:
         if self.phase != WAITING:
@@ -675,7 +683,13 @@ class RoomRuntime:
             eligible = [seat for seat in participants if seat in values]
             if eligible:
                 best = max(values[seat] for seat in eligible)
-                winners = sorted(seat for seat in eligible if values[seat] == best)
+                tied_winners = [seat for seat in eligible if values[seat] == best]
+                start_seat = (
+                    (self.dealer_seat + 1) % self.config.seat_count
+                    if self.dealer_seat is not None
+                    else 0
+                )
+                winners = self._ordered_from(start_seat, tied_winners)
                 share = side_pot // len(winners)
                 remainder = side_pot % len(winners)
                 for winner_seat in winners:

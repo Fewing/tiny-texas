@@ -72,8 +72,20 @@ def test_register_create_delete_room_flow(tmp_path, monkeypatch):
             assert socket.receive_json()["type"] == "state.snapshot"
             assert engine.pool.checkedout() == baseline
             socket.send_json({"type": "seat.take", "payload": {"seat_index": 0}})
-            assert socket.receive_json()["type"] == "state.snapshot"
+            snapshot = socket.receive_json()
+            assert snapshot["type"] == "state.snapshot"
+            assert snapshot["payload"]["players"][0]["connected"] is True
             assert socket.receive_json()["type"] == "action.accepted"
+            with client.websocket_connect(f"/ws/rooms/{room_code}") as second_socket:
+                assert second_socket.receive_json()["type"] == "state.snapshot"
+                assert socket.receive_json()["type"] == "state.snapshot"
+            assert app.state.room_manager._runtimes[room_code].players[0].connected is True
+            socket.send_text("{bad-json")
+            assert socket.receive_json()["type"] == "error"
+            socket.send_json(["not-a-dict"])
+            assert socket.receive_json()["type"] == "error"
+            socket.send_json({"type": "seat.take", "payload": "bad-payload"})
+            assert socket.receive_json()["type"] == "error"
             socket.send_json({"type": "ping"})
             assert socket.receive_json()["type"] == "pong"
             assert engine.pool.checkedout() == baseline

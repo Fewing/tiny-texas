@@ -315,3 +315,41 @@ def test_showdown_side_pot_awards_are_settled():
         },
     ]
     assert result.to_public()["showdown_players"] == result.showdown_players
+
+
+def test_seat_change_preserves_connected_status():
+    runtime = make_runtime()
+    runtime.seat_player(1, "alice", 0, connected=True)
+
+    runtime.seat_player(1, "alice", 3)
+
+    assert runtime.players[3].connected is True
+
+
+def test_showdown_odd_chip_goes_to_first_winner_left_of_dealer():
+    runtime = make_runtime()
+    runtime.seat_player(1, "alice", 0)
+    runtime.seat_player(2, "bob", 2)
+    runtime.seat_player(3, "cara", 4)
+    for user_id in (1, 2, 3):
+        runtime.set_ready(user_id, True)
+    runtime.start_hand()
+
+    runtime.dealer_seat = 2
+    runtime.phase = "river"
+    runtime.community_cards = ["As", "Ks", "Qs", "Js", "Ts"]
+    runtime.players[0].hole_cards = ["2c", "3d"]
+    runtime.players[2].folded = True
+    runtime.players[4].hole_cards = ["4c", "5d"]
+    runtime.players[0].total_bet = 50
+    runtime.players[2].total_bet = 1
+    runtime.players[4].total_bet = 50
+    runtime.players[0].stack = 950
+    runtime.players[2].stack = 999
+    runtime.players[4].stack = 950
+
+    result = runtime._finish_showdown()
+
+    assert result.pot == 101
+    assert runtime.players[4].stack == 1001
+    assert runtime.players[0].stack == 1000

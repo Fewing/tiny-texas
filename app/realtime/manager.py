@@ -25,6 +25,9 @@ class ConnectionManager:
         if not self._connections.get(room_code):
             self._connections.pop(room_code, None)
 
+    def is_connected(self, room_code: str, user_id: int) -> bool:
+        return bool(self._connections.get(room_code, {}).get(user_id))
+
     async def send_to_user(self, room_code: str, user_id: int, message: dict) -> None:
         dead: list[WebSocket] = []
         for websocket in list(self._connections.get(room_code, {}).get(user_id, ())):
@@ -54,7 +57,7 @@ class ConnectionManager:
                 try:
                     await websocket.send_json({"type": "room.deleted", "payload": {}})
                     await websocket.close(code=1000)
-                except RuntimeError:
+                except (RuntimeError, WebSocketDisconnect, OSError):
                     pass
 
     async def broadcast_error(self, room_code: str, user_id: int, message: str) -> None:

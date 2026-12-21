@@ -202,3 +202,74 @@ async def test_bot_turn_is_broadcast_before_bot_action():
         and snapshot["last_action"]["action_type"] == "call"
         for snapshot in connections.snapshots
     )
+
+
+@pytest.mark.asyncio
+async def test_busted_bot_auto_rebuys_and_starts_next_hand():
+    room = make_room()
+    user = User(id=1, username="alice", password_hash="hash")
+    service = GameService(RoomManager(), ConnectionManager())
+    runtime = service.room_manager.get_or_create(room)
+    runtime.seat_player(user.id, user.username, 0)
+    await service.add_bot(room, user, 1, "check_fold", "default")
+    runtime.players[1].stack = 0
+    runtime.players[1].ready = False
+
+    await service.set_ready(room, user, True)
+
+    assert runtime.phase == "preflop"
+    assert runtime.rebuy_counts[runtime.players[1].user_id] == 1
+    assert runtime.players[1].stack > 0
+
+
+@pytest.mark.asyncio
+async def test_bot_turn_releases_runtime_lock_for_phrase_and_sync(monkeypatch):
+    import asyncio
+    from app.game.models import PlayerAction
+
+    room = make_room()
+    user = User(id=1, username="alice", password_hash="hash")
+    service = GameService(RoomManager(), ConnectionManager())
+    runtime = service.room_manager.get_or_create(room)
+    runtime.seat_player(user.id, user.username, 0)
+    await service.add_bot(room, user, 1, "check_fold", "default")
+    await service.set_ready(room, user, True)
+
+    bot_started = asyncio.Event()
+    release_bot = asyncio.Event()
+
+    class SlowBot:
+        async def act(self, _observation, _legal_actions):
+            bot_started.set()
+            await release_bot.wait()
+            return PlayerAction("check")
+
+    monkeypatch.setattr("app.game.service.create_bot_strategy", lambda *_args, **_kwargs: SlowBot())
+
+    task = asyncio.create_task(service.submit_action(room, user, "call"))
+    await asyncio.wait_for(bot_started.wait(), timeout=1.0)
+
+    await asyncio.wait_for(service.send_phrase(room, user, "我要收米了"), timeout=0.5)
+    await asyncio.wait_for(service.sync_room(EmptyRoomPlayerDb(), room), timeout=0.5)
+
+    release_bot.set()
+    await asyncio.wait_for(task, timeout=1.0)
+
+    assert runtime.phase == "flop"
+    assert runtime.current_turn_seat == 0
+    assert runtime.bot_loop_active is False
+
+
+@pytest.mark.asyncio
+async def test_close_room_handles_disconnected_sockets_without_raising():
+    connections = ConnectionManager()
+    broken = AsyncMock()
+    broken.send_json.side_effect = WebSocketDisconnect(1006)
+    healthy = AsyncMock()
+    await connections.connect("ABC123", 1, broken)
+    await connections.connect("ABC123", 2, healthy)
+
+    await connections.close_room("ABC123")
+
+    healthy.send_json.assert_awaited_once_with({"type": "room.deleted", "payload": {}})
+    healthy.close.assert_awaited_once_with(code=1000)

@@ -39,13 +39,21 @@ async def room_socket(websocket: WebSocket, code: str) -> None:
         runtime = await service.sync_room(db, room)
         # Release the connection before waiting for WebSocket traffic.
         db.close()
-        async with runtime.lock:
-            runtime.set_connected(user.id, True)
         await connections.connect(room.code, user.id, websocket)
-        await websocket.send_json({"type": "state.snapshot", "payload": runtime.public_state(user.id)})
+        async with runtime.lock:
+            changed = runtime.set_connected(user.id, True)
+            snapshot = runtime.public_state(user.id)
+        if changed:
+            await connections.broadcast_state(runtime)
+        else:
+            await websocket.send_json({"type": "state.snapshot", "payload": snapshot})
 
         while True:
-            message = await websocket.receive_json()
+            try:
+                message = await websocket.receive_json()
+            except ValueError:
+                await connections.broadcast_error(room.code, user.id, "消息格式无效。")
+                continue
             with SessionLocal() as message_db:
                 await _handle_message(websocket, message_db, room, user, message)
     except WebSocketDisconnect:
@@ -57,7 +65,7 @@ async def room_socket(websocket: WebSocket, code: str) -> None:
             connections.disconnect(room.code, user.id, websocket)
             with SessionLocal() as cleanup_db:
                 room_exists = cleanup_db.scalar(select(Room.id).where(Room.id == room.id))
-            if room_exists is not None:
+            if room_exists is not None and not connections.is_connected(room.code, user.id):
                 runtime = service.room_manager.get_or_create(room)
                 async with runtime.lock:
                     runtime.set_connected(user.id, False)
@@ -68,9 +76,23 @@ async def room_socket(websocket: WebSocket, code: str) -> None:
 async def _handle_message(websocket: WebSocket, db, room: Room, user, message: dict) -> None:
     service = websocket.app.state.game_service
     connections = websocket.app.state.connection_manager
+    if not isinstance(message, dict):
+        await connections.broadcast_error(room.code, user.id, "消息格式无效。")
+        return
     message_type = message.get("type")
-    payload = message.get("payload") or {}
     request_id = message.get("request_id")
+    raw_payload = message.get("payload")
+    if raw_payload is None:
+        payload = {}
+    elif isinstance(raw_payload, dict):
+        payload = raw_payload
+    else:
+        await connections.send_to_user(
+            room.code,
+            user.id,
+            {"type": "error", "request_id": request_id, "payload": {"message": "消息参数格式无效。"}},
+        )
+        return
 
     try:
         if message_type == "ping":

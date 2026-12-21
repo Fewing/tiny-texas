@@ -9,7 +9,7 @@ from app.game.runtime import GameError, RoomRuntime, WAITING
 from app.realtime.manager import ConnectionManager
 from app.rooms.manager import RoomManager
 
-BOT_ACTION_LIMIT = 50
+BOT_ACTION_LIMIT = 200
 
 
 class GameService:
@@ -19,11 +19,12 @@ class GameService:
 
     async def sync_room(self, db: DbSession, room: Room) -> RoomRuntime:
         runtime = self.room_manager.get_or_create(room)
+        should_run_bots = False
         async with runtime.lock:
             runtime = self.room_manager.sync_from_db(db, room)
-            # Holding the lock means no other bot loop is still advancing this hand.
-            if runtime.phase != WAITING:
-                await self._run_bot_turns_locked(runtime)
+            should_run_bots = runtime.phase != WAITING
+        if should_run_bots:
+            await self._run_bot_turns(runtime)
         await self.connections.broadcast_state(runtime)
         return runtime
 
@@ -40,7 +41,12 @@ class GameService:
             ).scalar_one_or_none()
             if existing is not None:
                 raise GameError("该座位已被占用。")
-            runtime.seat_player(user.id, user.username, seat_index)
+            runtime.seat_player(
+                user.id,
+                user.username,
+                seat_index,
+                connected=self.connections.is_connected(runtime.code, user.id),
+            )
             room_player = _get_or_create_room_player(db, room, user)
             room_player.player_type = "human"
             room_player.seat_index = seat_index
@@ -67,7 +73,7 @@ class GameService:
             self._ready_waiting_bots(runtime)
             if ready and self._can_auto_start(runtime):
                 runtime.start_hand()
-            await self._run_bot_turns_locked(runtime)
+        await self._run_bot_turns(runtime)
         await self.connections.broadcast_state(runtime)
         return runtime
 
@@ -83,7 +89,7 @@ class GameService:
             if not starter.ready or starter.stack <= 0:
                 raise GameError("请先准备再开始手牌。")
             runtime.start_hand()
-            await self._run_bot_turns_locked(runtime)
+        await self._run_bot_turns(runtime)
         await self.connections.broadcast_state(runtime)
         return runtime
 
@@ -91,7 +97,7 @@ class GameService:
         runtime = self.room_manager.get_or_create(room)
         async with runtime.lock:
             runtime.submit_action(user.id, action_type, amount)
-            await self._run_bot_turns_locked(runtime)
+        await self._run_bot_turns(runtime)
         await self.connections.broadcast_state(runtime)
         return runtime
 
@@ -124,7 +130,7 @@ class GameService:
             runtime.set_ready(bot.user_id, True)
             if self._can_auto_start(runtime):
                 runtime.start_hand()
-            await self._run_bot_turns_locked(runtime)
+        await self._run_bot_turns(runtime)
         await self.connections.broadcast_state(runtime)
         return runtime
 
@@ -153,37 +159,64 @@ class GameService:
         )
         return runtime
 
-    async def _run_bot_turns_locked(self, runtime: RoomRuntime) -> None:
-        for _action_count in range(BOT_ACTION_LIMIT):
-            self._ready_waiting_bots(runtime)
-            if runtime.phase == WAITING:
-                if self._can_auto_start(runtime):
-                    runtime.start_hand()
-                    continue
+    async def _run_bot_turns(self, runtime: RoomRuntime) -> None:
+        async with runtime.lock:
+            if runtime.bot_loop_active:
                 return
+            runtime.bot_loop_active = True
 
-            current_seat = runtime.current_turn_seat
-            if current_seat is None:
-                return
-            player = runtime.players.get(current_seat)
-            if player is None or player.player_type != "bot":
-                return
+        try:
+            for _action_count in range(BOT_ACTION_LIMIT):
+                async with runtime.lock:
+                    self._ready_waiting_bots(runtime)
+                    if runtime.phase == WAITING:
+                        if self._can_auto_start(runtime):
+                            runtime.start_hand()
+                            continue
+                        runtime.bot_loop_active = False
+                        return
 
-            try:
-                strategy = create_bot_strategy(player.bot_strategy or "check_fold", player.bot_variant)
-            except ValueError as exc:
-                raise GameError(str(exc)) from exc
-            observation = runtime.bot_observation_for_user(player.user_id)
+                    current_seat = runtime.current_turn_seat
+                    if current_seat is None:
+                        runtime.bot_loop_active = False
+                        return
+                    player = runtime.players.get(current_seat)
+                    if player is None or player.player_type != "bot":
+                        runtime.bot_loop_active = False
+                        return
+
+                    try:
+                        strategy = create_bot_strategy(player.bot_strategy or "check_fold", player.bot_variant)
+                    except ValueError as exc:
+                        raise GameError(str(exc)) from exc
+                    observation = runtime.bot_observation_for_user(player.user_id)
+                    expected = (runtime.hand_number, runtime.phase, current_seat, len(runtime.actions))
+                    bot_user_id = player.user_id
+
+                await self.connections.broadcast_state(runtime)
+                action = await strategy.act(observation, observation.legal_actions)
+
+                async with runtime.lock:
+                    if (
+                        runtime.hand_number,
+                        runtime.phase,
+                        runtime.current_turn_seat,
+                        len(runtime.actions),
+                    ) != expected:
+                        continue
+                    runtime.submit_action(bot_user_id, action.action_type, action.amount)
+
             await self.connections.broadcast_state(runtime)
-            action = await strategy.act(observation, observation.legal_actions)
-            runtime.submit_action(player.user_id, action.action_type, action.amount)
-        raise GameError("机器人连续行动次数过多，请检查牌局状态。")
+            raise GameError("机器人连续行动次数过多，请检查牌局状态。")
+        finally:
+            async with runtime.lock:
+                runtime.bot_loop_active = False
 
     def _ready_waiting_bots(self, runtime: RoomRuntime) -> None:
         if runtime.phase != WAITING:
             return
         for player in runtime.players.values():
-            if player.player_type == "bot" and player.stack > 0 and not player.ready:
+            if player.player_type == "bot" and (not player.ready or player.stack <= 0):
                 runtime.set_ready(player.user_id, True)
 
     def _can_auto_start(self, runtime: RoomRuntime) -> bool:

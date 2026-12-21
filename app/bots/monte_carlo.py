@@ -49,7 +49,7 @@ class MonteCarloBot:
 
         started_at = time.monotonic()
         if observation.community_cards:
-            equity = self.estimate_equity(observation, started_at=started_at)
+            equity = await asyncio.to_thread(self.estimate_equity, observation, started_at=started_at)
             action = self._act_postflop(equity, observation, actions)
         else:
             action = self._act_preflop(observation, actions)
