@@ -65,6 +65,18 @@ def test_register_create_delete_room_flow(tmp_path, monkeypatch):
         assert "我们不生产米，我们只是慈善家的搬运工。" in room.text
 
         room_code = _room_code(room.text)
+        from app.db.session import engine
+
+        baseline = engine.pool.checkedout()
+        with client.websocket_connect(f"/ws/rooms/{room_code}") as socket:
+            assert socket.receive_json()["type"] == "state.snapshot"
+            assert engine.pool.checkedout() == baseline
+            socket.send_json({"type": "seat.take", "payload": {"seat_index": 0}})
+            assert socket.receive_json()["type"] == "state.snapshot"
+            assert socket.receive_json()["type"] == "action.accepted"
+            socket.send_json({"type": "ping"})
+            assert socket.receive_json()["type"] == "pong"
+            assert engine.pool.checkedout() == baseline
         lobby = client.get("/lobby")
         assert lobby.status_code == 200
         assert f'action="/rooms/{room_code}/delete"' in lobby.text

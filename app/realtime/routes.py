@@ -37,6 +37,8 @@ async def room_socket(websocket: WebSocket, code: str) -> None:
         service = websocket.app.state.game_service
         connections = websocket.app.state.connection_manager
         runtime = await service.sync_room(db, room)
+        # Release the connection before waiting for WebSocket traffic.
+        db.close()
         async with runtime.lock:
             runtime.set_connected(user.id, True)
         await connections.connect(room.code, user.id, websocket)
@@ -44,7 +46,8 @@ async def room_socket(websocket: WebSocket, code: str) -> None:
 
         while True:
             message = await websocket.receive_json()
-            await _handle_message(websocket, db, room, user, message)
+            with SessionLocal() as message_db:
+                await _handle_message(websocket, message_db, room, user, message)
     except WebSocketDisconnect:
         pass
     finally:
@@ -52,7 +55,8 @@ async def room_socket(websocket: WebSocket, code: str) -> None:
             service = websocket.app.state.game_service
             connections = websocket.app.state.connection_manager
             connections.disconnect(room.code, user.id, websocket)
-            room_exists = db.execute(select(Room.id).where(Room.id == room.id)).scalar_one_or_none()
+            with SessionLocal() as cleanup_db:
+                room_exists = cleanup_db.scalar(select(Room.id).where(Room.id == room.id))
             if room_exists is not None:
                 runtime = service.room_manager.get_or_create(room)
                 async with runtime.lock:

@@ -358,9 +358,9 @@ class RoomRuntime:
 
         self._post_blind(small_blind_seat, "small_blind", self.config.small_blind)
         self._post_blind(big_blind_seat, "big_blind", self.config.big_blind)
-        self.current_bet = max(player.current_bet for player in self.players.values() if player.in_hand)
+        self.current_bet = self.config.big_blind
         self.current_turn_seat = self._next_actor_after(big_blind_seat)
-        if self.current_turn_seat is None:
+        if self._betting_round_complete():
             return self._advance_streets_until_action_or_finish()
         return None
 
@@ -371,15 +371,19 @@ class RoomRuntime:
 
         to_call = max(0, self.current_bet - player.current_bet)
         max_total = player.current_bet + player.stack
+        # Several short all-ins can cumulatively reopen betting.
+        can_raise = (not player.has_acted or to_call >= self.min_raise) and any(
+            other is not player and self._can_act(other) for other in self.players.values()
+        )
         actions: list[dict] = []
         if to_call > 0:
             actions.append({"type": "fold", "amount": 0})
             actions.append({"type": "call", "amount": min(to_call, player.stack), "to_call": to_call})
-            if max_total > self.current_bet:
+            if can_raise and max_total > self.current_bet:
                 min_total = self.current_bet + self.min_raise
                 if max_total >= min_total:
                     actions.append({"type": "raise", "min": min_total, "max": max_total})
-            if player.stack > 0:
+            if can_raise or max_total <= self.current_bet:
                 actions.append({"type": "all_in", "amount": max_total})
             return actions
 
@@ -443,10 +447,6 @@ class RoomRuntime:
                 if raise_size >= self.min_raise:
                     self.min_raise = raise_size
 
-        if self.current_bet > old_current_bet:
-            for other in self.players.values():
-                if other.user_id != player.user_id and self._can_act(other):
-                    other.has_acted = False
         player.has_acted = True
         self._record_action(player.user_id, player.seat_index, action_type, committed or target_total, {"target": target_total})
         return self._advance_after_player_action(player.seat_index)
@@ -636,6 +636,10 @@ class RoomRuntime:
         actors = [player for player in self.players.values() if self._can_act(player)]
         if not actors:
             return True
+        if len(actors) == 1:
+            # No side betting is possible. Only an outstanding call needs a decision.
+            self.current_bet = max(p.current_bet for p in self._nonfolded_players())
+            return actors[0].current_bet == self.current_bet
         return all(player.has_acted and player.current_bet == self.current_bet for player in actors)
 
     def _finish_by_fold(self) -> HandResult:

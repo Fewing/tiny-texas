@@ -33,6 +33,57 @@ def seat_two_players(runtime: RoomRuntime) -> None:
     runtime.set_ready(2, True)
 
 
+def test_short_blind_auto_showdown():
+    runtime = make_runtime()
+    seat_two_players(runtime)
+    runtime.players[1].stack = 4
+    result = runtime.start_hand()
+    assert result and result.reason == "showdown"
+    assert sum(p.stack for p in runtime.players.values()) == 1004
+
+
+def test_short_all_in_does_not_reopen_raising():
+    runtime = make_runtime()
+    seat_two_players(runtime)
+    runtime.seat_player(3, "cara", 2)
+    runtime.set_ready(3)
+    runtime.players[1].stack = 15
+    runtime.start_hand()
+    runtime.submit_action(1, "call")
+    runtime.submit_action(2, "all_in")
+    runtime.submit_action(3, "call")
+    assert {a["type"] for a in runtime.legal_actions_for_user(1)} == {"fold", "call"}
+
+
+def test_short_big_blind_still_requires_full_call_until_heads_up():
+    runtime = make_runtime()
+    seat_two_players(runtime)
+    runtime.seat_player(3, "cara", 2)
+    runtime.set_ready(3)
+    runtime.players[2].stack = 7
+    runtime.start_hand()
+    assert runtime.current_bet == 10
+    runtime.submit_action(1, "fold")
+    assert runtime.current_bet == 7
+    assert {a["type"] for a in runtime.legal_actions_for_user(2)} == {"fold", "call"}
+    assert runtime.submit_action(2, "call").reason == "showdown"
+
+
+def test_cumulative_short_all_ins_reopen_raising():
+    runtime = make_runtime()
+    for seat, stack in enumerate([15, 20, 1000, 1000]):
+        runtime.seat_player(seat + 1, str(seat), seat)
+        runtime.players[seat].stack = stack
+        runtime.set_ready(seat + 1)
+    runtime.start_hand()
+    runtime.submit_action(4, "call")
+    runtime.submit_action(1, "all_in")
+    runtime.submit_action(2, "all_in")
+    runtime.submit_action(3, "call")
+    runtime.submit_action(4, "raise", 30)
+    assert runtime.current_bet == 30
+
+
 def test_public_state_hides_other_players_hole_cards():
     runtime = make_runtime()
     seat_two_players(runtime)
