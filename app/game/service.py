@@ -21,6 +21,9 @@ class GameService:
         runtime = self.room_manager.get_or_create(room)
         async with runtime.lock:
             runtime = self.room_manager.sync_from_db(db, room)
+            # Holding the lock means no other bot loop is still advancing this hand.
+            if runtime.phase != WAITING:
+                await self._run_bot_turns_locked(runtime)
         await self.connections.broadcast_state(runtime)
         return runtime
 

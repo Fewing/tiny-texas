@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 
-from fastapi import WebSocket
+from fastapi import WebSocket, WebSocketDisconnect
 
 from app.game.runtime import RoomRuntime
 
@@ -27,10 +27,10 @@ class ConnectionManager:
 
     async def send_to_user(self, room_code: str, user_id: int, message: dict) -> None:
         dead: list[WebSocket] = []
-        for websocket in self._connections.get(room_code, {}).get(user_id, set()):
+        for websocket in list(self._connections.get(room_code, {}).get(user_id, ())):
             try:
                 await websocket.send_json(message)
-            except RuntimeError:
+            except (RuntimeError, WebSocketDisconnect, OSError):
                 dead.append(websocket)
         for websocket in dead:
             self.disconnect(room_code, user_id, websocket)

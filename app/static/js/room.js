@@ -174,6 +174,8 @@ function connect() {
     const message = JSON.parse(data);
     switch (message.type) {
       case "state.snapshot": {
+        if (pending) restartPendingTimeout();
+        if (awaitingSnapshot) showFeedback();
         const previous = state;
         state = message.payload;
         connected = true;
@@ -215,15 +217,21 @@ function send(type, payload = {}) {
 
   showFeedback();
   const id = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  const timer = window.setTimeout(() => {
-    showFeedback("牌桌响应超时，正在重新同步。");
-    socket.close();
-  }, 15000);
-  pending = { id, timer };
+  pending = { id, timer: null };
+  restartPendingTimeout();
   socket.send(JSON.stringify({ version: 1, request_id: id, type, payload }));
   syncPending();
   effects.play("select");
   return true;
+}
+
+// The server acknowledges the request only after all consecutive bot turns.
+function restartPendingTimeout() {
+  window.clearTimeout(pending.timer);
+  pending.timer = window.setTimeout(() => {
+    showFeedback("牌桌响应超时，正在重新同步。");
+    socket.close();
+  }, 15000);
 }
 
 function syncPending() {

@@ -1,4 +1,7 @@
+from unittest.mock import AsyncMock
+
 import pytest
+from fastapi import WebSocketDisconnect
 
 from app.db.models import Room, User
 from app.game.runtime import GameError
@@ -151,6 +154,31 @@ async def test_check_fold_bot_acts_after_human_action():
     assert bot_actions
     assert bot_actions[-1].action_type == "check"
     assert runtime.current_turn_seat == 0
+
+
+@pytest.mark.asyncio
+async def test_sync_resumes_interrupted_bot_turn_with_disconnected_viewer():
+    room = make_room()
+    user = User(id=1, username="alice", password_hash="hash")
+    connections = ConnectionManager()
+    service = GameService(RoomManager(), connections)
+    runtime = service.room_manager.get_or_create(room)
+    runtime.seat_player(user.id, user.username, 0)
+    await service.add_bot(room, user, 1, "check_fold", "default")
+    await service.set_ready(room, user)
+    runtime.submit_action(user.id, "call")
+    assert runtime.current_turn_seat == 1
+
+    stale = AsyncMock()
+    stale.send_json.side_effect = WebSocketDisconnect(1006)
+    await connections.connect(room.code, user.id, stale)
+    await service.sync_room(EmptyRoomPlayerDb(), room)
+    stale.send_json.assert_awaited_once()
+    assert runtime.current_turn_seat == 0
+    assert runtime.phase == "flop"
+    count = len(runtime.actions)
+    await service.sync_room(EmptyRoomPlayerDb(), room)
+    assert len(runtime.actions) == count
 
 
 @pytest.mark.asyncio
